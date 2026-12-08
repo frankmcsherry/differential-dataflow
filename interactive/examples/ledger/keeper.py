@@ -289,11 +289,11 @@ class Keeper:
         # nothing: the change is what step.ddp calls ADDED and REMOVED (THE CHANGE), worked out here the same way.
         trial = types + ('let entries = input 0 : ((Entry), ());\nlet adds = input 1 : ((Entry), ());\n'
                          'let removes = input 2 : ((Entry), ());\n'
-                         'let found = adds + removes | distinct | join(entries, (entry, (), ()) -> (entry, ()));\n'
+                         'let found = adds + removes | distinct | join(entries, (entry, ((), ())) -> (entry, ()));\n'
                          'let had = found | distinct;\n'
                          'let has = found - removes + adds | distinct;\n'
-                         'let added = has - (has | join(had, (entry, (), ()) -> (entry, ())));\n'
-                         'let removed = had - (had | join(has, (entry, (), ()) -> (entry, ())));\n'
+                         'let added = has - (has | join(had, (entry, ((), ())) -> (entry, ())));\n'
+                         'let removed = had - (had | join(has, (entry, ((), ())) -> (entry, ())));\n'
                          'output "added" = added;\noutput "removed" = removed;\n'
                          'output "entries" = entries + added - removed;\noutput "delta" = added - removed;\n')
         rows = types + 'let own = input 0 : ((Id), (int, Frontier, int, Id, int));\noutput "own" = own;\n'

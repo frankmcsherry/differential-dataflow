@@ -44,7 +44,7 @@ def spans_program():
     import keeper
     return keeper.declarations() + f"""-- How many spans each ledger has.
 let entries = input 0 : ((Entry), ());
-output "out0" = entries((Span(((ledger, _, _, _), _))), ()) | count | map(((ledger), spans) -> ((ledger), (spans)));
+output "out0" = entries((Span(((ledger, _, _, _), _))), ()) |- ((ledger), ()) | count | map(((ledger), spans) -> ((ledger), (spans)));
 """
 MANY = f"""-- The ledgers that have two spans or more, each with how many.
 let tallies = input 0 : {TALLY};

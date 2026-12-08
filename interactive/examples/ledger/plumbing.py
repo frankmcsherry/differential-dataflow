@@ -8,7 +8,7 @@ The register is one cell that changes only by compare-and-swap, kept in etcd.
 The blob store keeps bytes under their hash, in SeaweedFS.
 Both are reached over HTTP with the standard library. LEDGER_ETCD may name several members of one etcd, with commas between.
 """
-import base64, concurrent.futures, hashlib, json, os, socket, struct, subprocess, threading, time, urllib.error, urllib.parse, urllib.request, zlib
+import base64, concurrent.futures, hashlib, json, os, re, socket, struct, subprocess, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 from http.client import HTTPConnection, HTTPException
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,7 +28,9 @@ SPACES = {"log": os.environ.get("LEDGER_LOG_SPACE", "log"), "blobs": os.environ.
 
 
 # The server is started under a shell that stops it when this process is gone, however this process ends.
-GUARD = '"$0" & pid=$!; trap "kill $pid; exit 0" TERM INT; while kill -0 $PPID 2>/dev/null; do sleep 0.2; done; kill $pid'
+# The server stops at the end of its stdin, so it is given this shell's, which the caller holds open: an asynchronous command
+# would otherwise read /dev/null.
+GUARD = '"$0" <&0 & pid=$!; trap "kill $pid; exit 0" TERM INT; while kill -0 $PPID 2>/dev/null; do sleep 0.2; done; kill $pid'
 
 
 class Server:
@@ -36,7 +38,7 @@ class Server:
     def __init__(self, port, workers=1, start=True):
         """With `start` false, this is a connection to a server that another process started."""
         env = dict(os.environ, DDIR_BIND=f"127.0.0.1:{port}", DDIR_WS_BIND=f"127.0.0.1:{port + 1}", DDIR_WORKERS=str(workers))
-        self.process = start and subprocess.Popen(["sh", "-c", GUARD, BIN], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+        self.process = start and subprocess.Popen(["sh", "-c", GUARD, BIN], cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(200):
             try:
@@ -48,6 +50,13 @@ class Server:
             raise RuntimeError("server never came up")
         self.count, self.buf = 0, b""
         self.tails, self.last = {}, None    # what each tail has sent and no one has taken; the last request's id
+        # The server has no tick (#1092): every feed says its time, `seal` moves one input, and `spin` waits.
+        # This connection keeps the epoch the spike's `tick` kept, and the inputs it feeds, so `requests` below can say
+        # "tick" and mean: seal every input this connection feeds at the epoch to the next, and spin.
+        # A program is ticked, or piloted if loaded with that word or if it reads a piloted program's output:
+        # a piloted program's inputs are moved by `advance`, which is now `seal`, and a tick leaves them be.
+        self.epoch = 0
+        self.programs = {}      # name: (the labels of the inputs this connection feeds, whether it is piloted)
 
     def line(self):
         while b"\n" not in self.buf:
@@ -65,11 +74,54 @@ class Server:
         data, self.buf = self.buf[:size], self.buf[size:]
         return data
 
+    def requests(self, requests):
+        """The spike's requests as master-next takes them, each with the place in `requests` it came from.
+        - `load`: `inputN=trace` is `N=trace`, and the word `piloted` is the connection's to keep, not the server's.
+        - `feed` with no time: at the epoch, or for a piloted program at its input's frontier (`time=now`).
+          A frame that has times keeps them.
+        - `advance P I T` is `seal P I T`.
+        - `tick` is a seal of each ticked input to the next epoch, and a `spin`.
+        - `drop P` forgets the program."""
+        out = []
+        for place, request in enumerate(requests):
+            line, body = request if isinstance(request, tuple) else (request, None)
+            words = line.split(" ")
+            if words[0] == "load":
+                head, _, text = line.partition("\n")
+                head = head.split(" ")
+                piloted = "piloted" in head
+                head = [word for word in head if word != "piloted"]
+                head = [word[len("input"):] if word.startswith("input") and "=" in word else word for word in head]
+                bound = {word.split("=")[0]: word.split("=")[1] for word in head if "=" in word}
+                if "from" in head: text = open(os.path.join(ROOT, head[head.index("from") + 1])).read()
+                code = "\n".join(each.split("--")[0] for each in text.split("\n"))
+                declared = sorted(set(re.findall(r"\binput\s+(\d+)\s*:", code)), key=int)
+                piloted = piloted or any(self.programs.get(trace.split("::")[0], ((), False))[1] for trace in bound.values())
+                self.programs[head[1]] = ([label for label in declared if label not in bound], piloted)
+                line = " ".join(head) + ("\n" + line.partition("\n")[2] if "\n" in line else "")
+            elif words[0] == "feed" and not any(word.startswith("time=") for word in words):
+                piloted = self.programs.get(words[1], ((), False))[1]
+                at = "time=now" if piloted else f"time={self.epoch}"
+                if words[3:4] == ["frame"]:
+                    if len(body) < 16 or struct.unpack_from("<2Q", body)[1] == 0: line = " ".join(words[:3] + [at] + words[3:])
+                elif words[3:4] == ["from"]: line = " ".join(words[:3] + [at] + words[3:])
+                else: line = line + " " + at
+            elif words[0] == "advance": line = " ".join(["seal"] + words[1:])
+            elif words[0] == "drop": self.programs.pop(words[1], None)
+            elif line == "tick":
+                self.epoch += 1
+                for name, (labels, piloted) in self.programs.items():
+                    if not piloted: out += [(f"seal {name} {label} {self.epoch}", place) for label in labels]
+                line = "spin"
+            out.append(((line, body) if body is not None else line, place))
+        return out
+
     def many(self, requests):
         """Send every request, then wait for every answer. A request is a line, or a line and the bytes that follow it.
         Returns what the last was answered with: its rows, each a line of text, or its frames, each as bytes.
         A tail on this connection sends its changes of a tick before the tick is answered. They are kept in `tails`:
         lines of text, or for a binary tail (kind, bytes), where the kind is "data" or "progress"."""
+        requests = [request for request, _ in self.requests(requests)]
         ids, sent = [], []
         for request in requests:
             self.count += 1
@@ -104,6 +156,8 @@ class Server:
         """Send every request and wait for every answer, as `many` does, and return what the server refused:
         {the request's place in `requests`: what the server said}. Nothing is raised, and every answer is read,
         so the connection is good for the next request whatever was refused."""
+        translated = self.requests(requests)
+        requests, places = [request for request, _ in translated], [place for _, place in translated]
         ids, sent = [], []
         for request in requests:
             self.count += 1
@@ -125,7 +179,7 @@ class Server:
             elif toks[0] not in want: continue
             else:
                 want.discard(toks[0])
-                if toks[1] != "ok": refused[ids.index(toks[0])] = line[:300]
+                if toks[1] != "ok": refused.setdefault(places[ids.index(toks[0])], line[:300])
         return refused
 
     def close(self):

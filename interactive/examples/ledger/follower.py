@@ -112,9 +112,9 @@ class Follower:
         types = model.declarations()
         # ORPHANS: the spans of a ledger that is not registered, which a follower takes out itself after a drop.
         orphans = ('let table = entries | distinct;\n'
-                   'let placed = table((Span((key, val))), ()) | map((((id, from, to, since), (lower, upper, batch)), ()) -> ((id), (from, to, since, lower, upper, batch)));\n'
-                   'let registered = table((Ledger((key, val))), ()) | map(((key, _), ()) -> (key, ())) | distinct;\n'
-                   'let lost = placed - (placed | join(registered, (id, rest, ()) -> (id, rest)));\n'
+                   'let placed = table((Span((key, val))), ()) |- ((key, val), ()) | map((((id, from, to, since), (lower, upper, batch)), ()) -> ((id), (from, to, since, lower, upper, batch)));\n'
+                   'let registered = table((Ledger((key, val))), ()) |- ((key, val), ()) | map(((key, _), ()) -> (key, ())) | distinct;\n'
+                   'let lost = placed - (placed | join(registered, (id, (rest, ())) -> (id, rest)));\n'
                    'output "orphans" = lost | map(((id), (from, to, since, lower, upper, batch)) -> ((((id, from, to, since), (lower, upper, batch)) inject Span), ()));\n')
         entries = lambda name: f'load {name} begin\n{types}let entries = input 0 : ((Entry), ());\noutput "entries" = entries;\n{orphans}{name} end-load'
         self.serves = role in ("all", "serve")      # whether `state` is fed, record by record, for those who tail
