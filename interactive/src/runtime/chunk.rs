@@ -22,7 +22,10 @@
 //! refill), so `gather_lanes` source indices stay valid for the whole call. The `Chunk` contract
 //! permits this — "consume at least one input; the harness may re-invoke."
 
+mod pager;
+
 use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -136,7 +139,9 @@ impl<T, R> Indexed<T, R> {
 struct Entry<T, R> {
     rows: usize,
     bounds: Option<(i64, i64)>,
-    data: Indexed<T, R>,
+    data: RefCell<Option<Rc<Indexed<T, R>>>>,
+    readers: Cell<usize>,
+    page: OnceCell<pager::Page<T, R>>,
 }
 
 /// Immutable updates sorted by (arrangement key, value, time), with equal
@@ -158,11 +163,15 @@ impl<T, R> Default for CorgiChunk<T, R> {
 /// An open read. Row positions into these columns remain valid for this pin's
 /// lifetime. A subsequent keyed read may return a different subset.
 #[must_use]
-pub struct Pinned<T, R>(Rc<Entry<T, R>>);
+pub struct Pinned<T, R> {
+    data: Rc<Indexed<T, R>>,
+    // Drop the reader's data reference before the last release can evict it.
+    lease: pager::Lease<T, R>,
+}
 
 impl<T, R> std::ops::Deref for Pinned<T, R> {
     type Target = Indexed<T, R>;
-    fn deref(&self) -> &Self::Target { &self.0.data }
+    fn deref(&self) -> &Self::Target { &self.data }
 }
 
 impl<T, R> CorgiChunk<T, R> {
@@ -183,7 +192,10 @@ impl<T, R> CorgiChunk<T, R> {
             let ids = h.ints(&ends);
             (ids[0], ids[1])
         });
-        Self(Rc::new(Entry { rows, bounds, data }))
+        Self(Rc::new(Entry {
+            rows, bounds, data: RefCell::new(Some(Rc::new(data))),
+            readers: Cell::new(0), page: OnceCell::new(),
+        }))
     }
 
     /// Inclusive signed identifier bounds. Only an empty chunk has no bounds.
@@ -193,6 +205,7 @@ impl<T, R> CorgiChunk<T, R> {
     /// With `Some(ids)`, the identifiers must be sorted. The read covers
     /// every update for those identifiers and may include extra rows.
     /// A return value of `None` proves a miss. `Some(&[])` always misses.
+    #[track_caller]
     pub fn pin(&self, id_restriction: Option<&[i64]>) -> Option<Pinned<T, R>> {
         if let Some(ids) = id_restriction {
             debug_assert!(ids.is_sorted());
@@ -201,9 +214,10 @@ impl<T, R> CorgiChunk<T, R> {
             });
             if !overlaps { return None; }
         }
-        Some(Pinned(Rc::clone(&self.0)))
+        Some(pager::open(&self.0))
     }
 
+    #[track_caller]
     fn full(&self) -> Pinned<T, R> { self.pin(None).unwrap() }
 
     fn from_kv(h: &mut Heap, kv: Handle, times: ColTimes<T>, diffs: Vec<R>) -> Self {
@@ -287,6 +301,7 @@ where
     /// Pin the first chunk in each batch whose bounds overlap `lo..=end`,
     /// where [`Self::read_end`] determines `end`. [`Scan::complete`] adds any
     /// remaining pins for that identifier.
+    #[track_caller]
     pub(super) fn scan(batches: &[Rc<ChunkBatch<Self>>], lo: i64) -> Scan<'_, T, R> {
         let end = Self::read_end(batches, lo);
         let mut pins = Vec::new();
@@ -305,6 +320,7 @@ where
     /// Pin all updates for the sorted `ids` across batches, including shared endpoints.
     /// Pins may include other identifiers. They follow batch and chunk order
     /// so callers can refer to rows by pin index and row offset.
+    #[track_caller]
     pub(super) fn pin_batches(batches: &[Rc<ChunkBatch<Self>>], ids: &[i64]) -> Vec<Pinned<T, R>> {
         debug_assert!(ids.is_sorted());
         let mut pins = Vec::new();
@@ -550,8 +566,10 @@ where
         let single = chunks.len() == 1;
         let (ckv, mut ctimes, cdiffs) = if single {
             let ch = &mut chunks[0];
-            let (t, d) = match Rc::get_mut(&mut ch.0) {
-                Some(inner) => (std::mem::take(&mut inner.data.columns.times), std::mem::take(&mut inner.data.columns.diffs)),
+            // If this pin is the last handle, it can own the columns outright.
+            if Rc::strong_count(&ch.lease.0) == 1 { ch.lease.0.data.take(); }
+            let (t, d) = match Rc::get_mut(&mut ch.data) {
+                Some(inner) => (std::mem::take(&mut inner.columns.times), std::mem::take(&mut inner.columns.diffs)),
                 None => (ch.times().clone(), ch.diffs().to_vec()),
             };
             (ch.kv(&mut h), t, d)
@@ -566,8 +584,12 @@ where
         if !done && bounds.len() == 1 {
             if single {
                 let mut chunk = chunks.pop().unwrap();
-                if let Some(inner) = Rc::get_mut(&mut chunk.0) { inner.data.columns.times = ctimes; inner.data.columns.diffs = cdiffs; }
-                input.push_front(Self(Rc::clone(&chunk.0)));
+                if let Some(inner) = Rc::get_mut(&mut chunk.data) {
+                    inner.columns.times = ctimes;
+                    inner.columns.diffs = cdiffs;
+                    chunk.lease.0.data.replace(Some(chunk.data.clone()));
+                }
+                input.push_front(Self(Rc::clone(&chunk.lease.0)));
             } else { input.push_front(Self::from_kv(&mut h, ckv, ctimes, cdiffs)); }
             return;
         }
@@ -619,7 +641,7 @@ where
     }
 
     /// Maximal packing via the harness [`pack`]: coalesce by concatenating columns ([`Heap::gather_spans`]),
-    /// split by ranges ([`Heap::gather_spans`]), seal as a no-op (all chunks are resident).
+    /// split by ranges ([`Heap::gather_spans`]), register only settled outputs with the worker pager.
     fn settle(input: &mut VecDeque<Self>, done: bool, out: &mut VecDeque<Self>) {
         pack(
             input,
@@ -646,7 +668,7 @@ where
                 let r = Self::from_kv(&mut h, part, rt, chunk.diffs()[m..].to_vec());
                 (l, r)
             },
-            |chunk| chunk,
+            |chunk| { pager::seal(&chunk.0); chunk },
         );
     }
 }
@@ -816,9 +838,18 @@ fn integer(s: &Shape) -> bool {
     }
 }
 
+// Collision tests that replace the routing function must use it again
+// when a previously sorted run is reconstructed from its declared keys.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_HASH: Cell<Option<fn(&Root) -> Vec<i64>>> = const { Cell::new(None) };
+}
+
 impl Key {
     pub(super) fn admit(data: Root) -> Self {
         if integer(&data.root().shape()) { return Self { data, hashes: None }; }
+        #[cfg(test)]
+        if let Some(hash) = TEST_HASH.get() { return Self { hashes: Some(hash(&data)), data }; }
         let mut h = Heap::new();
         let key = data.import(&mut h);
         let hashes = h.row_hashes(&key).into_iter().map(|x| x as i64).collect();
@@ -1514,9 +1545,9 @@ mod test {
                             assert_eq!(chunk.diffs()[row], read.diffs()[original]);
                         }
                         if selected.len() == source.len_() {
-                            assert!(Rc::ptr_eq(&source.0, &chunk.0));
+                            assert!(Rc::ptr_eq(&source.0, &chunk.lease.0));
                         } else {
-                            assert!(!Rc::ptr_eq(&source.0, &chunk.0));
+                            assert!(!Rc::ptr_eq(&source.0, &chunk.lease.0));
                         }
                     }
                 }

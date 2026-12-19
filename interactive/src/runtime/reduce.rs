@@ -1063,11 +1063,11 @@ mod tests {
     }
 
     /// One batch of the rows, with keys `(k, 7k)` identified by their hash, or forged to `k % 2`.
-    fn batch(rows: &[&Row], forged: bool) -> Option<CBatch<Time>> {
+    fn batch(rows: &[&Row]) -> Option<CBatch<Time>> {
         if rows.is_empty() { return None; }
         let pairs = |pair: fn(&Row) -> (u64, u64)| f::product(vec![ints(rows.iter().map(|r| pair(r).0)), ints(rows.iter().map(|r| pair(r).1))]);
         let keys = pairs(|r| (r.0, r.0 * 7));
-        let keys = if forged { Key { hashes: Some(rows.iter().map(|r| (r.0 % 2) as i64).collect()), data: keys } } else { Key::admit(keys) };
+        let keys = Key::admit(keys);
         let chunk = forced(keys, pairs(|r| r.1), rows.iter().map(|r| r.2.clone()).collect(), rows.iter().map(|r| r.3).collect());
         Some(Rc::new(chunk.test_parts(7)))
     }
@@ -1151,7 +1151,12 @@ mod tests {
                         results
                     }
                     let mut direct = CorgiReduceTactic::new(reducer.clone(), limit, (shape.clone(), shape.clone()), since.clone());
-                    let direct = drive(&mut direct, retires.iter().map(|(novel, upper)| (batch(novel, forged), upper.clone())).collect(), |batch: CBatch<Time>| {
+                    // Give both initial admission and any reloads the same deliberately bad hash.
+                    use crate::runtime::chunk::TEST_HASH;
+                    if forged {
+                        TEST_HASH.set(Some(|keys| keys.root().child(0).unwrap().ints().iter().map(|k| k % 2).collect()));
+                    }
+                    let direct = drive(&mut direct, retires.iter().map(|(novel, upper)| (batch(novel), upper.clone())).collect(), |batch: CBatch<Time>| {
                         assert!(differential_dataflow::trace::chunk::is_graded(&batch.chunks));
                         let mut rows = Netted::new();
                         for chunk in batch.chunks.iter() {
@@ -1163,6 +1168,7 @@ mod tests {
                         let chunks = batch.chunks.iter().flat_map(|chunk| chunk.test_parts(3).chunks).collect();
                         (rows, Rc::new(ChunkBatch::new(chunks)))
                     });
+                    TEST_HASH.set(None);
                     let logic = move |_key: &(u64, u64), input: &[((u64, u64), Diff)], current: &mut Vec<(Vec<u64>, Diff)>, updates: &mut Vec<(Vec<u64>, Diff)>| {
                         if !input.is_empty() { updates.extend(wanted(input)); }
                         updates.extend(current.iter().map(|(value, diff)| (value.clone(), -diff)));
