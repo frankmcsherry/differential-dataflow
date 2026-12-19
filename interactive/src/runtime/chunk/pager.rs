@@ -1,6 +1,8 @@
 //! Worker-local experiment. Only settled payloads participate. The last
 //! available copy is never discarded, so the RAM limit is a target.
+mod disk;
 mod history;
+use disk::{Disk, Extent};
 use super::{CorgiContainer, Entry, Indexed, Pinned};
 use crate::ir::Diff;
 use std::any::Any;
@@ -15,7 +17,16 @@ use timely::dataflow::channels::ContainerBytes;
 thread_local! {
     static ACTIVE: Option<Rc<Pool>> = std::env::var("DDIR_RAM_BUDGET").ok().map(|s| {
         let budget = s.parse().expect("DDIR_RAM_BUDGET is bytes per worker");
-        Rc::new(Pool::new(budget, std::env::var("DDIR_RAM_KEEP").as_deref() != Ok("0")))
+        let mut pool = Pool::new(budget, std::env::var("DDIR_RAM_KEEP").as_deref() != Ok("0"));
+        if let Some(dir) = std::env::var_os("DDIR_SPILL_DIR") {
+            let compress = match std::env::var("DDIR_SPILL_CODEC").as_deref() {
+                Ok("raw") => false,
+                Ok("lz4") | Err(std::env::VarError::NotPresent) => true,
+                _ => panic!("DDIR_SPILL_CODEC must be raw or lz4"),
+            };
+            pool.disk = Some(Disk::new(dir.into(), compress));
+        }
+        Rc::new(pool)
     });
 }
 
@@ -82,6 +93,7 @@ struct Readers {
 }
 
 struct Pool {
+    disk: Option<Disk>,
     readers: Option<RefCell<Readers>>,
     budget: usize,
     keep: bool,
@@ -97,6 +109,7 @@ impl Pool {
         Self {
             budget,
             keep,
+            disk: None,
             readers: (std::env::var("DDIR_RAM_PINS").as_deref() == Ok("1")).then(RefCell::default),
             clock: Cell::default(),
             idle: RefCell::default(),
@@ -147,6 +160,9 @@ impl Drop for Pool {
                 eprintln!("DDIR_SITE {site} max_bytes={bytes} max_chunks={chunks} at_peak_bytes={at_peak} at_peak_chunks={live}");
             }
         }
+        if let Some(disk) = &self.disk {
+            eprintln!("DDIR_DISK {:?} nocache={}", disk.stats(), cfg!(target_os = "macos"));
+        }
         if let Some(profile) = &self.profile {
             eprintln!("DDIR_RAM_PROFILE {:?}", profile.get());
         }
@@ -170,9 +186,10 @@ pub(super) struct Page<T, R> {
     // A zero charge denotes a cold page.
     decoded: Cell<usize>,
     image: RefCell<Option<Box<[u8]>>>,
+    extent: Cell<Option<Extent>>,
     attempted: Cell<bool>,
     rejected: Cell<bool>,
-    decode: fn(&[u8]) -> Indexed<T, R>,
+    decode: fn(Vec<u8>) -> Indexed<T, R>,
 }
 
 impl<T, R> Page<T, R> {
@@ -224,6 +241,9 @@ impl<T, R> Page<T, R> {
 impl<T, R> Drop for Page<T, R> {
     fn drop(&mut self) {
         self.remove();
+        if let Some(extent) = self.extent.take() {
+            self.pool.disk.as_ref().unwrap().release(extent);
+        }
         if let (Some(cell), Some(sizes)) = (&self.pool.profile, &self.models) {
             let mut profile = cell.get();
             for (i, bytes) in sizes.iter().enumerate() {
@@ -253,8 +273,11 @@ fn charge<T, R>(data: &Indexed<T, R>) -> usize {
         + data.hashes.as_ref().map_or(0, |v| v.capacity() * 8)
 }
 
-fn decode<T>(image: &[u8]) -> Indexed<T, Diff> {
-    let raw = lz4_flex::decompress_size_prepended(image).expect("local LZ4 image");
+fn decompress(image: &[u8]) -> Vec<u8> {
+    lz4_flex::decompress_size_prepended(image).expect("local LZ4 image")
+}
+
+fn decode<T>(raw: Vec<u8>) -> Indexed<T, Diff> {
     let c = CorgiContainer::from_bytes(BytesMut::from(raw).freeze());
     Indexed::new(c.keys, c.vals, c.times, c.diffs)
 }
@@ -294,6 +317,7 @@ fn register<T: 'static>(pool: &Rc<Pool>, entry: &Rc<Entry<T, Diff>>) {
         site: Cell::default(),
         decoded: Cell::new(bytes),
         image: RefCell::default(),
+        extent: Cell::default(),
         attempted: Cell::default(),
         rejected: Cell::default(),
         decode,
@@ -324,7 +348,10 @@ impl<T> Victim for Entry<T, Diff> {
         let p = self.page.get().unwrap();
         p.idle_at.set(None);
         let bytes = p.decoded.get();
-        if p.image.borrow().is_none() {
+        // Both policies write at most once while the backing copy exists.
+        // Disk holds the only encoded copy in spill mode. A second eviction
+        // can just drop the clean decoded cache entry.
+        if p.extent.get().is_none() && p.image.borrow().is_none() {
             let start = Instant::now();
             let mut raw = Vec::with_capacity(bytes);
             self.data
@@ -333,25 +360,28 @@ impl<T> Victim for Entry<T, Diff> {
                 .unwrap()
                 .columns
                 .into_bytes(&mut raw);
-            // LZ4's size prefix can describe at most u32::MAX bytes.
-            if u32::try_from(raw.len()).is_err() {
-                p.rejected.set(true);
-                return;
-            }
-            let image = lz4_flex::compress_prepend_size(&raw).into_boxed_slice();
+            // The LZ4 prefix is a u32. Disk can always take raw frames.
+            let disk = p.pool.disk.as_ref();
+            let image = (disk.is_none_or(|d| d.compress) && u32::try_from(raw.len()).is_ok())
+                .then(|| lz4_flex::compress_prepend_size(&raw).into_boxed_slice());
             p.attempted.set(true);
             p.pool.update(|s| {
                 s.encode_ns += start.elapsed().as_nanos();
                 s.encoded += 1;
             });
-            if image.len() >= bytes {
-                // The decoded copy is cheaper. Do not repeatedly retry it.
+            if let Some(disk) = disk {
+                let compressed = image.as_deref().filter(|i| i.len() < raw.len());
+                let extent = disk.write(compressed.unwrap_or(&raw), compressed.is_some());
+                p.extent.set(Some(extent));
+            } else if let Some(image) = image.filter(|i| i.len() < bytes) {
+                p.pool.update(|s| s.compressed += image.len());
+                p.image.replace(Some(image));
+            } else {
+                // With RAM alone the decoded copy is cheaper.
                 p.rejected.set(true);
                 p.pool.update(|s| s.incompressible += 1);
                 return;
             }
-            p.pool.update(|s| s.compressed += image.len());
-            p.image.replace(Some(image));
         }
         self.data.take();
         p.decoded.set(0);
@@ -368,8 +398,18 @@ pub(super) fn open<T, R>(entry: &Rc<Entry<T, R>>) -> Pinned<T, R> {
     if let Some(p) = entry.page.get() {
         p.remove();
         if p.decoded.get() == 0 {
+            // Account for disk time separately from decoding and rebuilding ids.
+            let from_disk = p.extent.get().map(|extent| {
+                let image = p.pool.disk.as_ref().unwrap().read(extent);
+                (image, extent.compressed)
+            });
             let start = Instant::now();
-            let data = (p.decode)(p.image.borrow().as_ref().unwrap());
+            let raw = match from_disk {
+                Some((image, false)) => image,
+                Some((image, true)) => decompress(&image),
+                None => decompress(p.image.borrow().as_ref().unwrap()),
+            };
+            let data = (p.decode)(raw);
             assert_eq!(data.times().len(), entry.rows);
             debug_assert!(data.ids().is_sorted());
             let bytes = charge(&data);
@@ -379,7 +419,7 @@ pub(super) fn open<T, R>(entry: &Rc<Entry<T, R>>) -> Pinned<T, R> {
                 s.decoded += bytes;
                 s.loads += 1;
                 s.load_ns += start.elapsed().as_nanos();
-                if !p.pool.keep {
+                if p.pool.disk.is_none() && !p.pool.keep {
                     s.compressed -= p.image.take().unwrap().len();
                 }
             });
@@ -531,6 +571,52 @@ mod tests {
             assert_eq!((s.evictions, s.pinned, s.decoded), (3, 0, 0));
             drop(c);
             assert_eq!(pool.stats.get().compressed, 0);
+        }
+    }
+
+    #[test]
+    fn disk_spills_on_last_release_and_reuses_clean_backing() {
+        for compress in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut pool = Pool::new(0, true);
+            pool.disk = Some(Disk::new(dir.path().into(), compress));
+            let pool = Rc::new(pool);
+            let disk = pool.disk.as_ref().unwrap();
+            let c = run();
+            let held = c.full();
+            let ids = held.ids().into_owned();
+            register(&pool, &c.0);
+            let alias = c.clone();
+            let second = alias.full();
+            drop(held);
+            assert_eq!(disk.stats().writes, 0);
+            drop(second);
+            assert_eq!(disk.stats().writes, 1);
+            assert_eq!(pool.stats.get().decoded, 0);
+            assert_eq!(pool.stats.get().compressed, 0);
+            assert_eq!(c.0.page.get().unwrap().extent.get().unwrap().compressed, compress);
+            assert!(c.pin(Some(&[ids[0] ^ 1])).is_none());
+            assert_eq!(disk.stats().reads, 0);
+            for round in 1..=2 {
+                let read = c.pin(Some(&ids[..1])).unwrap();
+                let other = alias.full();
+                assert!(Rc::ptr_eq(&read.data, &other.data));
+                assert_eq!(&*read.ids(), ids.as_slice());
+                assert_eq!(read.times().get(17), 17);
+                assert_eq!(read.diffs(), &vec![-2; ids.len()]);
+                assert_eq!(disk.stats().reads, round);
+                drop((other, read));
+                assert_eq!(disk.stats().writes, 1);
+                assert_eq!(pool.stats.get().decoded, 0);
+            }
+            let read = c.full();
+            drop((c, alias));
+            assert!(disk.stats().live_bytes > 0);
+            assert_eq!(read.diffs()[0], -2);
+            drop(read);
+            assert_eq!(disk.stats().live_bytes, 0);
+            assert_eq!(disk.stats().writes, 1);
+            assert_eq!(pool.stats.get().pinned, 0);
         }
     }
 
