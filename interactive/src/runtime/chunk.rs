@@ -214,7 +214,7 @@ impl<T, R> CorgiChunk<T, R> {
             });
             if !overlaps { return None; }
         }
-        Some(pager::open(&self.0))
+        pager::open(&self.0, id_restriction)
     }
 
     #[track_caller]

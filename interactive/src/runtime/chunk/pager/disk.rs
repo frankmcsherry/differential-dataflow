@@ -25,8 +25,9 @@ fn span(len: usize) -> u64 {
 pub(super) struct Stats {
     pub(super) writes: usize,
     pub(super) reads: usize,
+    pub(super) read_calls: usize,
     write_bytes: u64,
-    read_bytes: u64,
+    pub(super) read_bytes: u64,
     write_ns: u128,
     read_ns: u128,
     pub(super) live_bytes: u64,
@@ -83,6 +84,7 @@ impl Store {
 pub(super) struct Disk {
     dir: PathBuf,
     pub(super) compress: bool,
+    pub(super) read_gap: usize,
     store: RefCell<Store>,
 }
 
@@ -91,6 +93,7 @@ impl Disk {
         Self {
             dir,
             compress,
+            read_gap: 16 * 1024,
             store: RefCell::default(),
         }
     }
@@ -124,18 +127,37 @@ impl Disk {
     }
 
     pub(super) fn read(&self, extent: Extent) -> Vec<u8> {
+        self.read_ranges(extent, std::iter::once(0..extent.len))
+            .pop()
+            .unwrap()
+    }
+
+    /// One logical load can issue several disjoint byte reads, all
+    /// relative to the same immutable extent.
+    pub(super) fn read_ranges(
+        &self,
+        extent: Extent,
+        ranges: impl Iterator<Item = std::ops::Range<usize>>,
+    ) -> Vec<Vec<u8>> {
         let start = Instant::now();
         let mut store = self.store.borrow_mut();
         let file = store.file.get_mut().expect("a spilled page has a file");
-        let mut image = vec![0; extent.len];
-        file.seek(SeekFrom::Start(extent.offset))
-            .expect("seek DDIR spill file");
-        file.read_exact(&mut image).expect("read DDIR spill image");
+        let images: Vec<_> = ranges
+            .map(|range| {
+                assert!(range.start < range.end && range.end <= extent.len);
+                let mut image = vec![0; range.len()];
+                file.seek(SeekFrom::Start(extent.offset + range.start as u64))
+                    .expect("seek DDIR spill file");
+                file.read_exact(&mut image).expect("read DDIR spill image");
+                image
+            })
+            .collect();
         let s = &mut store.stats;
         s.reads += 1;
-        s.read_bytes += extent.len as u64;
+        s.read_calls += images.len();
+        s.read_bytes += images.iter().map(|image| image.len() as u64).sum::<u64>();
         s.read_ns += start.elapsed().as_nanos();
-        image
+        images
     }
 
     pub(super) fn release(&self, extent: Extent) {

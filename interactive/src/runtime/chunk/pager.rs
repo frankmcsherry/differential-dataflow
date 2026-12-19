@@ -1,12 +1,13 @@
 //! Worker-local experiment. Only settled payloads participate. The last
 //! available copy is never discarded, so the RAM limit is a target.
+mod blocks;
 mod disk;
 mod history;
-use disk::{Disk, Extent};
 use super::{CorgiContainer, Entry, Indexed, Pinned};
 use crate::ir::Diff;
+use disk::{Disk, Extent};
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::panic::Location;
 use std::rc::{Rc, Weak};
@@ -25,6 +26,14 @@ thread_local! {
                 _ => panic!("DDIR_SPILL_CODEC must be raw or lz4"),
             };
             pool.disk = Some(Disk::new(dir.into(), compress));
+            if let Ok(target) = std::env::var("DDIR_BLOCK_BYTES") {
+                let bytes = target.parse().expect("DDIR_BLOCK_BYTES is a positive byte target");
+                assert!(bytes > 0);
+                pool.block_bytes = Some(bytes);
+                if let Ok(gap) = std::env::var("DDIR_READ_GAP") {
+                    pool.disk.as_mut().unwrap().read_gap = gap.parse().expect("DDIR_READ_GAP is bytes between reads");
+                }
+            }
         }
         Rc::new(pool)
     });
@@ -49,6 +58,14 @@ struct Stats {
     peak_excess_without_pinned_images: usize,
     encode_ns: u128,
     load_ns: u128,
+    directory_bytes: usize,
+    peak_directory_bytes: usize,
+    blocks_written: usize,
+    blocks_available: usize,
+    blocks_decoded: usize,
+    subset_loads: usize,
+    subset_hits: usize,
+    directory_misses: usize,
 }
 
 trait Victim {
@@ -94,6 +111,7 @@ struct Readers {
 
 struct Pool {
     disk: Option<Disk>,
+    block_bytes: Option<usize>,
     readers: Option<RefCell<Readers>>,
     budget: usize,
     keep: bool,
@@ -110,6 +128,7 @@ impl Pool {
             budget,
             keep,
             disk: None,
+            block_bytes: None,
             readers: (std::env::var("DDIR_RAM_PINS").as_deref() == Ok("1")).then(RefCell::default),
             clock: Cell::default(),
             idle: RefCell::default(),
@@ -123,13 +142,14 @@ impl Pool {
         change(&mut s);
         s.peak_pinned = s.peak_pinned.max(s.pinned);
         s.peak_compressed = s.peak_compressed.max(s.compressed);
+        s.peak_directory_bytes = s.peak_directory_bytes.max(s.directory_bytes);
         self.stats.set(s);
     }
 
     fn trim(&self) {
         loop {
-            let s = self.stats.get();
-            let excess = (s.decoded + s.compressed).saturating_sub(self.budget);
+            let current = self.stats.get();
+            let excess = (current.decoded + current.compressed).saturating_sub(self.budget);
             if excess == 0 {
                 return;
             }
@@ -161,7 +181,11 @@ impl Drop for Pool {
             }
         }
         if let Some(disk) = &self.disk {
-            eprintln!("DDIR_DISK {:?} nocache={}", disk.stats(), cfg!(target_os = "macos"));
+            eprintln!(
+                "DDIR_DISK {:?} nocache={}",
+                disk.stats(),
+                cfg!(target_os = "macos")
+            );
         }
         if let Some(profile) = &self.profile {
             eprintln!("DDIR_RAM_PROFILE {:?}", profile.get());
@@ -189,7 +213,12 @@ pub(super) struct Page<T, R> {
     extent: Cell<Option<Extent>>,
     attempted: Cell<bool>,
     rejected: Cell<bool>,
-    decode: fn(Vec<u8>) -> Indexed<T, R>,
+    directory: OnceCell<blocks::Directory>,
+    // A sparse read is a separate, discardable decoded entry. A second
+    // incompatible pin never changes the coordinates of an existing one.
+    subset: RefCell<Option<(Vec<usize>, Rc<Entry<T, R>>)>>,
+    fragment: bool,
+    load: fn(&Rc<Entry<T, R>>, Option<&[i64]>) -> Option<Rc<Entry<T, R>>>,
 }
 
 impl<T, R> Page<T, R> {
@@ -228,7 +257,10 @@ impl<T, R> Page<T, R> {
         let id = self.pool.clock.get();
         self.pool.clock.set(id + 1);
         assert!(self.idle_at.replace(Some(id)).is_none());
-        self.pool.idle.borrow_mut().insert(id, self.victim.clone());
+        self.pool
+            .idle
+            .borrow_mut()
+            .insert(id, Weak::clone(&self.victim));
     }
 
     fn remove(&self) {
@@ -254,7 +286,10 @@ impl<T, R> Drop for Page<T, R> {
         self.pool.update(|s| {
             s.decoded -= self.decoded.get();
             s.compressed -= self.image.get_mut().as_ref().map_or(0, |x| x.len());
-            s.retired_unencoded += usize::from(!self.attempted.get());
+            s.retired_unencoded += usize::from(!self.fragment && !self.attempted.get());
+            if let Some(dir) = self.directory.get() {
+                s.directory_bytes -= dir.bytes();
+            }
         });
     }
 }
@@ -298,16 +333,20 @@ pub(super) fn seal<T: 'static, R: 'static>(entry: &Rc<Entry<T, R>>) {
 }
 
 fn register<T: 'static>(pool: &Rc<Pool>, entry: &Rc<Entry<T, Diff>>) {
+    attach(pool, entry, false);
+}
+
+fn attach<T: 'static>(pool: &Rc<Pool>, entry: &Rc<Entry<T, Diff>>, fragment: bool) {
     let bytes = charge(entry.data.borrow().as_ref().unwrap());
-    let victim: Rc<dyn Victim> = entry.clone();
+    let victim: Rc<dyn Victim> = Rc::clone(entry) as Rc<dyn Victim>;
     let page = entry.page.get_or_init(|| Page {
-        pool: pool.clone(),
+        pool: Rc::clone(pool),
         victim: Rc::downgrade(&victim),
-        models: pool.profile.as_ref().map(|cell| {
+        models: pool.profile.as_ref().filter(|_| !fragment).map(|cell| {
             let sizes = history::sizes(bytes, entry.data.borrow().as_ref().unwrap());
             let mut profile = cell.get();
-            for (i, bytes) in sizes.iter().enumerate() {
-                profile.live[i] += bytes;
+            for (i, size) in sizes.iter().enumerate() {
+                profile.live[i] += size;
                 profile.peak[i] = profile.peak[i].max(profile.live[i]);
             }
             cell.set(profile);
@@ -320,8 +359,16 @@ fn register<T: 'static>(pool: &Rc<Pool>, entry: &Rc<Entry<T, Diff>>) {
         extent: Cell::default(),
         attempted: Cell::default(),
         rejected: Cell::default(),
-        decode,
+        directory: OnceCell::new(),
+        subset: RefCell::default(),
+        fragment,
+        load,
     });
+    if fragment {
+        // The caller pins this freshly loaded entry before trimming.
+        pool.update(|s| s.decoded += bytes);
+        return;
+    }
     let idle = entry.readers.get() == 0;
     pool.update(|s| {
         s.sealed += 1;
@@ -338,7 +385,10 @@ fn register<T: 'static>(pool: &Rc<Pool>, entry: &Rc<Entry<T, Diff>>) {
     pool.trim();
     if pool.readers.is_some() {
         let s = pool.stats.get();
-        eprintln!("DDIR_SEAL sealed={} decoded={} compressed={} pinned={}", s.sealed, s.decoded, s.compressed, s.pinned);
+        eprintln!(
+            "DDIR_SEAL sealed={} decoded={} compressed={} pinned={}",
+            s.sealed, s.decoded, s.compressed, s.pinned
+        );
     }
 }
 
@@ -351,36 +401,54 @@ impl<T> Victim for Entry<T, Diff> {
         // Both policies write at most once while the backing copy exists.
         // Disk holds the only encoded copy in spill mode. A second eviction
         // can just drop the clean decoded cache entry.
-        if p.extent.get().is_none() && p.image.borrow().is_none() {
+        if !p.fragment && p.extent.get().is_none() && p.image.borrow().is_none() {
             let start = Instant::now();
-            let mut raw = Vec::with_capacity(bytes);
-            self.data
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .columns
-                .into_bytes(&mut raw);
-            // The LZ4 prefix is a u32. Disk can always take raw frames.
-            let disk = p.pool.disk.as_ref();
-            let image = (disk.is_none_or(|d| d.compress) && u32::try_from(raw.len()).is_ok())
-                .then(|| lz4_flex::compress_prepend_size(&raw).into_boxed_slice());
-            p.attempted.set(true);
-            p.pool.update(|s| {
-                s.encode_ns += start.elapsed().as_nanos();
-                s.encoded += 1;
-            });
-            if let Some(disk) = disk {
-                let compressed = image.as_deref().filter(|i| i.len() < raw.len());
-                let extent = disk.write(compressed.unwrap_or(&raw), compressed.is_some());
-                p.extent.set(Some(extent));
-            } else if let Some(image) = image.filter(|i| i.len() < bytes) {
-                p.pool.update(|s| s.compressed += image.len());
-                p.image.replace(Some(image));
+            if let Some(target) = p.pool.block_bytes {
+                let disk = p.pool.disk.as_ref().unwrap();
+                let (directory, image) = blocks::Directory::encode(
+                    self.data.borrow().as_ref().unwrap(),
+                    target,
+                    disk.compress,
+                );
+                p.attempted.set(true);
+                p.pool.update(|s| {
+                    s.encoded += 1;
+                    s.encode_ns += start.elapsed().as_nanos();
+                    s.directory_bytes += directory.bytes();
+                    s.blocks_written += directory.len();
+                });
+                p.extent.set(Some(disk.write(&image, false)));
+                assert!(p.directory.set(directory).is_ok());
             } else {
-                // With RAM alone the decoded copy is cheaper.
-                p.rejected.set(true);
-                p.pool.update(|s| s.incompressible += 1);
-                return;
+                let mut raw = Vec::with_capacity(bytes);
+                self.data
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .columns
+                    .into_bytes(&mut raw);
+                // The LZ4 prefix is a u32. Disk can always take raw frames.
+                let disk = p.pool.disk.as_ref();
+                let image = (disk.is_none_or(|d| d.compress) && u32::try_from(raw.len()).is_ok())
+                    .then(|| lz4_flex::compress_prepend_size(&raw).into_boxed_slice());
+                p.attempted.set(true);
+                p.pool.update(|s| {
+                    s.encode_ns += start.elapsed().as_nanos();
+                    s.encoded += 1;
+                });
+                if let Some(disk) = disk {
+                    let compressed = image.as_deref().filter(|i| i.len() < raw.len());
+                    let extent = disk.write(compressed.unwrap_or(&raw), compressed.is_some());
+                    p.extent.set(Some(extent));
+                } else if let Some(image) = image.filter(|i| i.len() < bytes) {
+                    p.pool.update(|s| s.compressed += image.len());
+                    p.image.replace(Some(image));
+                } else {
+                    // With RAM alone the decoded copy is cheaper.
+                    p.rejected.set(true);
+                    p.pool.update(|s| s.incompressible += 1);
+                    return;
+                }
             }
         }
         self.data.take();
@@ -392,38 +460,87 @@ impl<T> Victim for Entry<T, Diff> {
     }
 }
 
+/// Fill the full entry or return a distinct, disposable view for a sparse
+/// read. Both use the normal pin counts, budget and last-release queue.
+fn load<T: 'static>(entry: &Rc<Entry<T, Diff>>, ids: Option<&[i64]>) -> Option<Rc<Entry<T, Diff>>> {
+    let p = entry.page.get().unwrap();
+    let (data, elapsed) = if let Some(dir) = p.directory.get() {
+        let keep = dir.select(ids);
+        if keep.is_empty() {
+            p.pool.update(|s| s.directory_misses += 1);
+            return None;
+        }
+        if let Some((cached, view)) = p.subset.borrow().as_ref() {
+            if *cached == keep && view.data.borrow().is_some() {
+                p.pool.update(|s| s.subset_hits += 1);
+                return Some(Rc::clone(view));
+            }
+        }
+        p.subset.take();
+        let (data, elapsed) = dir.read(
+            p.pool.disk.as_ref().unwrap(),
+            p.extent.get().unwrap(),
+            &keep,
+        );
+        p.pool.update(|s| {
+            s.blocks_available += dir.len();
+            s.blocks_decoded += keep.len();
+        });
+        if keep.len() < dir.len() {
+            let view = super::CorgiChunk::from_indexed(data).0;
+            attach(&p.pool, &view, true);
+            p.subset.replace(Some((keep, Rc::clone(&view))));
+            p.pool.update(|s| {
+                s.loads += 1;
+                s.load_ns += elapsed;
+                s.subset_loads += 1;
+            });
+            return Some(view);
+        }
+        (data, elapsed)
+    } else {
+        let from_disk = p.extent.get().map(|extent| {
+            let image = p.pool.disk.as_ref().unwrap().read(extent);
+            (image, extent.compressed)
+        });
+        let start = Instant::now();
+        let raw = match from_disk {
+            Some((image, false)) => image,
+            Some((image, true)) => decompress(&image),
+            None => decompress(p.image.borrow().as_ref().unwrap()),
+        };
+        let data = decode(raw);
+        (data, start.elapsed().as_nanos())
+    };
+    assert_eq!(data.times().len(), entry.rows);
+    debug_assert!(data.ids().is_sorted());
+    let bytes = charge(&data);
+    p.decoded.set(bytes);
+    entry.data.replace(Some(Rc::new(data)));
+    p.pool.update(|s| {
+        s.decoded += bytes;
+        s.loads += 1;
+        s.load_ns += elapsed;
+        if p.pool.disk.is_none() && !p.pool.keep {
+            s.compressed -= p.image.take().unwrap().len();
+        }
+    });
+    Some(Rc::clone(entry))
+}
+
 #[track_caller]
-pub(super) fn open<T, R>(entry: &Rc<Entry<T, R>>) -> Pinned<T, R> {
+pub(super) fn open<T, R>(entry: &Rc<Entry<T, R>>, ids: Option<&[i64]>) -> Option<Pinned<T, R>> {
+    let loaded;
+    let entry = match entry.page.get() {
+        Some(p) if p.decoded.get() == 0 => {
+            loaded = (p.load)(entry, ids)?;
+            &loaded
+        }
+        _ => entry,
+    };
     let first = entry.readers.get() == 0;
     if let Some(p) = entry.page.get() {
         p.remove();
-        if p.decoded.get() == 0 {
-            // Account for disk time separately from decoding and rebuilding ids.
-            let from_disk = p.extent.get().map(|extent| {
-                let image = p.pool.disk.as_ref().unwrap().read(extent);
-                (image, extent.compressed)
-            });
-            let start = Instant::now();
-            let raw = match from_disk {
-                Some((image, false)) => image,
-                Some((image, true)) => decompress(&image),
-                None => decompress(p.image.borrow().as_ref().unwrap()),
-            };
-            let data = (p.decode)(raw);
-            assert_eq!(data.times().len(), entry.rows);
-            debug_assert!(data.ids().is_sorted());
-            let bytes = charge(&data);
-            p.decoded.set(bytes);
-            entry.data.replace(Some(Rc::new(data)));
-            p.pool.update(|s| {
-                s.decoded += bytes;
-                s.loads += 1;
-                s.load_ns += start.elapsed().as_nanos();
-                if p.pool.disk.is_none() && !p.pool.keep {
-                    s.compressed -= p.image.take().unwrap().len();
-                }
-            });
-        }
         p.pool.update(|s| {
             s.pins += 1;
             if first {
@@ -437,10 +554,11 @@ pub(super) fn open<T, R>(entry: &Rc<Entry<T, R>>) -> Pinned<T, R> {
         }
     }
     entry.readers.set(entry.readers.get() + 1);
-    Pinned {
-        data: entry.data.borrow().as_ref().unwrap().clone(),
-        lease: Lease(entry.clone()),
-    }
+    let data = Rc::clone(entry.data.borrow().as_ref().unwrap());
+    Some(Pinned {
+        data,
+        lease: Lease(Rc::clone(entry)),
+    })
 }
 
 pub(super) struct Lease<T, R>(pub(super) Rc<Entry<T, R>>);
@@ -539,7 +657,7 @@ mod tests {
             let pool = Rc::new(Pool::new(0, keep));
             let c = run();
             let first = c.full();
-            let keys = first.keys().clone();
+            let keys = std::sync::Arc::clone(first.keys());
             let ids = first.ids().into_owned();
             register(&pool, &c.0);
             let second = c.clone().full();
@@ -594,7 +712,10 @@ mod tests {
             assert_eq!(disk.stats().writes, 1);
             assert_eq!(pool.stats.get().decoded, 0);
             assert_eq!(pool.stats.get().compressed, 0);
-            assert_eq!(c.0.page.get().unwrap().extent.get().unwrap().compressed, compress);
+            assert_eq!(
+                c.0.page.get().unwrap().extent.get().unwrap().compressed,
+                compress
+            );
             assert!(c.pin(Some(&[ids[0] ^ 1])).is_none());
             assert_eq!(disk.stats().reads, 0);
             for round in 1..=2 {
