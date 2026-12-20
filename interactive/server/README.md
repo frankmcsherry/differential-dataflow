@@ -356,3 +356,7 @@ fronting proxy if a deployment ever needs one.
 The [LDBC-derived workload](../bench/ldbc/README.md) runs parameterized interactive
 queries and maintained BI queries together through this server. It includes a
 tiny correctness fixture and can read an existing SNB CSV snapshot for timing.
+
+The [offered-load benchmark](../bench/offered/README.md) measures throughput,
+backlog and latency for joins and iterative reachability. It generates its
+own data and checks the answers at every logical time.
